@@ -43,6 +43,16 @@ export type MySqlConnectionParams = {
 	database: string;
 };
 
+export type MSSQLConnectionParams = {
+	type: ConnectionType.MSSQL;
+	schemas?: string[];
+	host: string;
+	port?: string;
+	user: string;
+	password: string;
+	database: string;
+};
+
 export type OracleConnectionParams = {
 	type: ConnectionType.ORACLE;
 	host: string;
@@ -148,6 +158,7 @@ export type ConnectionParams = (
 	| DatabricksConnectionParams
 	| PostgresConnectionParams
 	| MySqlConnectionParams
+	| MSSQLConnectionParams
 	| OracleConnectionParams
 	| SnowflakeConnectionParams
 	| HeavyDBConnectionParams
@@ -164,3 +175,9 @@ export type Connection = {
 
 /** User-provided fields for testing or creating a connection. */
 export type ConnectionInput = ConnectionParams;
+
+/** One entry rendered in the connection schema/database picker step. */
+export type SelectableDatabaseItem = {
+	name: string;
+	available: boolean;
+};

@@ -29,6 +29,7 @@ const SCHEMA_STEP = 'Select Schemas';
  * and ingest everything the credentials can see.
  */
 const SCHEMA_SELECTION_TYPES: ReadonlySet<ConnectionType> = new Set([
+	ConnectionType.MSSQL,
 	ConnectionType.DATABRICKS,
 	ConnectionType.SNOWFLAKE,
 	ConnectionType.KYUUBI,
@@ -90,6 +91,7 @@ const KEEPS_STORED_CREDENTIAL: ReadonlySet<string> = new Set([
 const DEFAULT_PORTS: Partial<Record<ConnectionType, string>> = {
 	[ConnectionType.POSTGRESQL]: '5432',
 	[ConnectionType.MYSQL]: '3306',
+	[ConnectionType.MSSQL]: '1433',
 	[ConnectionType.ORACLE]: '1521',
 	[ConnectionType.HEAVYDB]: '6274',
 	[ConnectionType.KYUUBI]: '10000',
@@ -165,8 +167,8 @@ const toFieldValues = (params: ConnectionParams): FieldValues => {
 export type ConnectionModalProps = {
 	open: boolean;
 	/**
-	 * Editing when set. The connector type and database name are the connection's
-	 * identity on the backend, so both are fixed for the life of the record.
+	 * Editing when set. The connector type and database name are fixed, along
+	 * with the host and port for SQL Server.
 	 */
 	connection?: Connection | null;
 	onConfirm: () => void;
@@ -216,10 +218,10 @@ export const ConnectionModal = ({
 	 * changes: then the backend refuses a blank credential and it has to be
 	 * entered again.
 	 */
-	const keepCurrentKeys = useMemo<ReadonlySet<ConnectionFieldKey>>(() => {
-		if (connection == null) return new Set();
+	const changedSetting = useMemo(() => {
+		if (connection == null) return undefined;
 		const initial = toFieldValues(connection.connection);
-		const serverSettingsChanged = connectionFieldsFor(connection.connection.type).some(
+		return connectionFieldsFor(connection.connection.type).find(
 			(field) =>
 				field.secret !== true &&
 				!KEEPS_STORED_CREDENTIAL.has(field.key) &&
@@ -235,8 +237,11 @@ export const ConnectionModal = ({
 						initial[field.key],
 						initial.host,
 					),
-		);
-		if (serverSettingsChanged) return new Set();
+		)?.label;
+	}, [connection, values]);
+
+	const keepCurrentKeys = useMemo<ReadonlySet<ConnectionFieldKey>>(() => {
+		if (connection == null || changedSetting != null) return new Set();
 		const stored = connection.connection as Record<string, unknown>;
 		const bigQueryUsesAdc =
 			connection.connection.type === ConnectionType.BIGQUERY &&
@@ -251,12 +256,14 @@ export const ConnectionModal = ({
 				)
 				.map((field) => field.key),
 		);
-	}, [connection, values]);
+	}, [connection, changedSetting]);
 
-	const readOnlyKeys = useMemo<ReadonlySet<ConnectionFieldKey>>(
-		() => (editing ? new Set<ConnectionFieldKey>(['database']) : new Set()),
-		[editing],
-	);
+	const readOnlyKeys = useMemo<ReadonlySet<ConnectionFieldKey>>(() => {
+		if (!editing) return new Set();
+		return new Set(
+			connectionType === ConnectionType.MSSQL ? ['database', 'host', 'port'] : ['database'],
+		);
+	}, [connectionType, editing]);
 
 	const supportsSchemaSelection = SCHEMA_SELECTION_TYPES.has(connectionType);
 
@@ -291,7 +298,14 @@ export const ConnectionModal = ({
 				if (explicitSchema) {
 					return { ...base, schemas: [explicitSchema] } as ConnectionInput;
 				}
-				if (selectedSchemas.length > 0) {
+				// On SQL Server edits omission preserves the previous list. An
+				// explicit empty array clears it when the last box is unchecked.
+				if (
+					selectedSchemas.length > 0 ||
+					(editing &&
+						connectionType === ConnectionType.MSSQL &&
+						initialSchemas.length > 0)
+				) {
 					return { ...base, schemas: selectedSchemas } as ConnectionInput;
 				}
 			}
@@ -304,7 +318,15 @@ export const ConnectionModal = ({
 			}
 			return base as ConnectionInput;
 		},
-		[connectionType, values, supportsSchemaSelection, selectedSchemas, explicitSchema],
+		[
+			connectionType,
+			values,
+			supportsSchemaSelection,
+			selectedSchemas,
+			explicitSchema,
+			editing,
+			initialSchemas,
+		],
 	);
 
 	const fieldsComplete = useMemo(() => {
@@ -438,6 +460,7 @@ export const ConnectionModal = ({
 						onFieldChange={handleFieldChange}
 						readOnlyKeys={readOnlyKeys}
 						keepCurrentKeys={keepCurrentKeys}
+						changedSetting={changedSetting}
 						testSuccessMessage={testSuccessMessage}
 						onTestConnection={() => {
 							void handleTestConnection();
@@ -457,6 +480,7 @@ export const ConnectionModal = ({
 						<ConnectionSelectDataStep
 							availableDatabases={availableSchemas}
 							selectedDatabases={selectedSchemas}
+							savedDatabases={initialSchemas}
 							onSelectionChange={handleSchemaSelectionChange}
 						/>
 					</div>

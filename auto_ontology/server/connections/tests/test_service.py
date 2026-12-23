@@ -3,7 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -11,7 +14,12 @@ from auto_ontology.server.connections import service
 from auto_ontology.server.connections.router import _serialize_connection
 
 
-def _snowflake_connection() -> dict[str, object]:
+@pytest.fixture(autouse=True)
+def _stub_scope_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(service, "hold_scope", lambda _: nullcontext())
+
+
+def _snowflake_connection(**extra: object) -> dict[str, object]:
     return {
         "type": "snowflake",
         "account": "account",
@@ -20,6 +28,16 @@ def _snowflake_connection() -> dict[str, object]:
         "password": "secret",
         "database": "database",
         "schemas": ["GPU_FLEET"],
+        **extra,
+    }
+
+
+def _snowflake_keypair_connection(**extra: object) -> dict[str, object]:
+    return {
+        **_snowflake_connection(),
+        "password": "",
+        "private_key": "-----BEGIN PRIVATE KEY-----\nnew-key\n",
+        **extra,
     }
 
 
@@ -62,7 +80,9 @@ def test_create_connection_persists_connection_without_vault() -> None:
     stored = json.loads(insert_connection.call_args.kwargs["connection"])
     assert stored["password"] == "secret"
     assert stored["schemas"] == ["GPU_FLEET"]
-    trigger_ingest.assert_called_once_with(connection)
+    trigger_ingest.assert_called_once_with(
+        {"database": "database", "scope_version": stored["scope_version"]}
+    )
 
 
 def test_public_connection_payload_redacts_credentials() -> None:
@@ -139,6 +159,17 @@ def _databricks_connection(**extra: object) -> dict[str, object]:
     }
 
 
+def _mssql_connection(**extra: object) -> dict[str, object]:
+    return {
+        "type": "mssql",
+        "host": "sql.example.test",
+        "user": "service-account",
+        "password": "stored-password",
+        "database": "main",
+        **extra,
+    }
+
+
 def test_test_connection_accepts_a_schema_that_exists() -> None:
     connector = _StubConnector(["Sales", "marketing"])
 
@@ -189,6 +220,122 @@ def test_test_connection_allows_the_connection_an_edit_replaces() -> None:
     assert schemas == ["sales"]
 
 
+def test_test_connection_reuses_a_password_at_the_same_effective_destination() -> None:
+    stored = _mssql_connection(host="SQL.example.test", port="01433")
+    with (
+        patch.object(service, "_stored_connection", return_value=stored),
+        patch.object(
+            service, "create_connector", return_value=_StubConnector(["sales"])
+        ) as create_connector,
+    ):
+        service.test_connection(
+            _mssql_connection(port="", password="", schemas=["sales"]), replacing="main"
+        )
+
+    url = urlsplit(create_connector.call_args.args[0])
+    assert url.port == 1433
+    assert url.password == "stored-password"
+
+
+@pytest.mark.parametrize(
+    ("stored", "submitted"),
+    [
+        (_databricks_connection(), _mssql_connection(password="")),
+        (
+            _databricks_connection(),
+            _databricks_connection(http_path="/sql/1.0/warehouses/other", password=""),
+        ),
+        (
+            _mssql_connection(type="trino", http_scheme="https"),
+            _mssql_connection(type="trino", http_scheme="http", password=""),
+        ),
+    ],
+    ids=["engine", "warehouse-path", "http-transport"],
+)
+def test_test_connection_requires_credentials_for_a_different_destination(
+    stored: dict[str, object], submitted: dict[str, object]
+) -> None:
+    with (
+        patch.object(service, "_stored_connection", return_value=stored),
+        patch.object(service, "create_connector") as create_connector,
+        pytest.raises(
+            ValueError,
+            match=(
+                "type cannot be changed"
+                if stored.get("type") != submitted.get("type")
+                else "access token"
+                if stored.get("type") == "databricks"
+                else "password"
+            ),
+        ),
+    ):
+        service.test_connection(submitted, replacing="main")
+
+    create_connector.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [{"host": "other.example.test"}, {"port": "11433"}],
+    ids=["host", "port"],
+)
+def test_test_connection_rejects_a_sql_server_endpoint_change(
+    destination: dict[str, str],
+) -> None:
+    with (
+        patch.object(service, "_stored_connection", return_value=_mssql_connection()),
+        patch.object(service, "create_connector") as create_connector,
+        pytest.raises(ValueError, match="SQL Server connection's host or port"),
+    ):
+        service.test_connection(
+            _mssql_connection(password="fresh-password", **destination),
+            replacing="main",
+        )
+
+    create_connector.assert_not_called()
+
+
+def test_test_connection_accepts_a_fresh_snowflake_key_without_a_password() -> None:
+    stored = _snowflake_connection(account="old-account")
+    with (
+        patch.object(service, "_stored_connection", return_value=stored),
+        patch.object(
+            service, "create_connector", return_value=_StubConnector([])
+        ) as create_connector,
+    ):
+        service.test_connection(
+            _snowflake_keypair_connection(account="new-account"),
+            replacing="database",
+        )
+
+    url = create_connector.call_args.args[0]
+    assert "password" not in url
+    assert "private_key=" in url
+
+
+def test_test_connection_accepts_password_auth_for_a_new_snowflake_account() -> None:
+    stored = {
+        **_snowflake_connection(account="old-account"),
+        "private_key": "stored-key",
+        "private_key_passphrase": "stored-passphrase",
+    }
+    with (
+        patch.object(service, "_stored_connection", return_value=stored),
+        patch.object(
+            service, "create_connector", return_value=_StubConnector([])
+        ) as create_connector,
+    ):
+        service.test_connection(
+            _snowflake_connection(account="new-account", password="fresh-password"),
+            replacing="database",
+        )
+
+    connection_string = create_connector.call_args.args[0]
+    url = urlsplit(connection_string)
+    assert url.password == "fresh-password"
+    assert "private_key=" not in connection_string
+
+
 def test_test_connection_rejects_renaming_the_database_it_replaces() -> None:
     with patch.object(
         service, "_stored_connection", return_value=_databricks_connection()
@@ -201,6 +348,224 @@ def test_test_connection_rejects_renaming_the_database_it_replaces() -> None:
             assert "cannot be changed" in str(exc)
         else:
             raise AssertionError("expected a ValueError for the renamed database")
+
+
+@pytest.mark.parametrize(
+    ("connection_type", "destination", "password"),
+    [
+        ("mssql", {"host": "other.example.test"}, "fresh-password"),
+        ("sqlserver", {"port": "11433"}, "fresh-password"),
+        ("mssql", {"host": "other.example.test"}, ""),
+    ],
+    ids=["host", "port-alias", "blank-password"],
+)
+def test_update_sql_server_rejects_an_endpoint_change_before_writing(
+    connection_type: str, destination: dict[str, str], password: str
+) -> None:
+    with (
+        patch.object(
+            service,
+            "_stored_connection",
+            return_value=_mssql_connection(type=connection_type),
+        ),
+        patch.object(service, "write_secret") as write_secret,
+        patch.object(service, "insert_connection") as insert_connection,
+        patch.object(service, "_refresh_connection_caches") as refresh_caches,
+        patch.object(service, "trigger_ingest") as trigger_ingest,
+        pytest.raises(ValueError, match="SQL Server connection's host or port"),
+    ):
+        service.update_connection(
+            database_name="main",
+            connection=_mssql_connection(
+                type=connection_type, password=password, **destination
+            ),
+        )
+
+    write_secret.assert_not_called()
+    insert_connection.assert_not_called()
+    refresh_caches.assert_not_called()
+    trigger_ingest.assert_not_called()
+
+
+def test_update_sql_server_rotates_password_at_the_same_effective_endpoint() -> None:
+    stored = _mssql_connection(host="SQL.example.test", port="01433", schemas=["sales"])
+    with (
+        patch.object(service, "_stored_connection", return_value=stored),
+        patch.object(service, "is_vault_configured", return_value=False),
+        patch.object(service, "insert_connection") as insert_connection,
+        patch.object(service, "_refresh_connection_caches") as refresh_caches,
+        patch.object(service, "trigger_ingest") as trigger_ingest,
+    ):
+        service.update_connection(
+            database_name="main",
+            connection=_mssql_connection(password="fresh-password", port=""),
+        )
+
+    saved = json.loads(insert_connection.call_args.kwargs["connection"])
+    assert saved["password"] == "fresh-password"
+    assert saved["schemas"] == ["sales"]
+    refresh_caches.assert_called_once_with()
+    trigger_ingest.assert_not_called()
+
+
+@pytest.mark.parametrize("vault", [False, True], ids=["catalog", "vault"])
+def test_update_sql_server_checks_the_connection_after_waiting_for_replacement(
+    vault: bool,
+) -> None:
+    stored = _mssql_connection()
+    replacement = _mssql_connection(host="replacement.example.test")
+
+    @contextmanager
+    def lock_after_replacement(database_name: str) -> Iterator[None]:
+        nonlocal stored
+        assert database_name == "main"
+        # The handoff finishes while the edit waits to acquire the scope lock.
+        stored = replacement
+        yield
+
+    with (
+        patch.object(service, "hold_scope", lock_after_replacement),
+        patch.object(service, "list_connections", side_effect=lambda: [stored]),
+        patch.object(service, "is_vault_configured", return_value=vault),
+        patch.object(service, "write_secret") as write_secret,
+        patch.object(service, "insert_connection") as insert_connection,
+        patch.object(service, "_refresh_connection_caches") as refresh_caches,
+        patch.object(service, "trigger_ingest") as trigger_ingest,
+        pytest.raises(ValueError, match="SQL Server connection's host or port"),
+    ):
+        service.update_connection(
+            database_name="main",
+            connection=_mssql_connection(password="rotated-password"),
+        )
+
+    write_secret.assert_not_called()
+    insert_connection.assert_not_called()
+    refresh_caches.assert_not_called()
+    trigger_ingest.assert_not_called()
+
+
+@pytest.mark.parametrize("schemas", [[], ["billing"]], ids=["clear", "replace"])
+def test_update_sql_server_can_change_a_saved_schema_allowlist(
+    schemas: list[str],
+) -> None:
+    stored = _mssql_connection(schemas=["sales"])
+    with (
+        patch.object(service, "_stored_connection", return_value=stored),
+        patch.object(service, "is_vault_configured", return_value=False),
+        patch.object(service, "insert_connection") as insert_connection,
+        patch.object(service, "_refresh_connection_caches"),
+        patch.object(service, "trigger_ingest") as trigger_ingest,
+    ):
+        service.update_connection(
+            database_name="main",
+            connection=_mssql_connection(password="fresh-password", schemas=schemas),
+        )
+
+    saved = json.loads(insert_connection.call_args.kwargs["connection"])
+    assert saved["schemas"] == schemas
+    trigger_ingest.assert_called_once()
+
+
+def test_update_snowflake_keypair_does_not_restore_stored_password() -> None:
+    stored = _snowflake_connection(account="old-account")
+    with (
+        patch.object(service, "_stored_connection", return_value=stored),
+        patch.object(service, "is_vault_configured", return_value=False),
+        patch.object(service, "insert_connection") as insert_connection,
+        patch.object(service, "_refresh_connection_caches"),
+        patch.object(service, "trigger_ingest"),
+    ):
+        updated = service.update_connection(
+            database_name="database",
+            connection=_snowflake_keypair_connection(account="new-account"),
+        )
+
+    assert updated["password"] == ""
+    assert updated["private_key"]
+    saved = json.loads(insert_connection.call_args.kwargs["connection"])
+    assert saved["password"] == ""
+    assert saved["private_key"]
+
+
+def test_update_snowflake_password_does_not_restore_key_for_new_account() -> None:
+    stored = {
+        **_snowflake_connection(account="old-account", password=""),
+        "private_key": "old-key",
+        "private_key_passphrase": "old-passphrase",
+    }
+    with (
+        patch.object(service, "_stored_connection", return_value=stored),
+        patch.object(service, "is_vault_configured", return_value=False),
+        patch.object(service, "insert_connection") as insert_connection,
+        patch.object(service, "_refresh_connection_caches"),
+        patch.object(service, "trigger_ingest"),
+    ):
+        updated = service.update_connection(
+            database_name="database",
+            connection=_snowflake_connection(
+                account="new-account", password="fresh-password"
+            ),
+        )
+
+    assert updated["password"] == "fresh-password"
+    assert "private_key" not in updated
+    assert "private_key_passphrase" not in updated
+    saved = json.loads(insert_connection.call_args.kwargs["connection"])
+    assert saved["password"] == "fresh-password"
+    assert "private_key" not in saved
+    assert "private_key_passphrase" not in saved
+
+
+def test_test_connection_requires_stored_key_passphrase_for_new_account() -> None:
+    stored = _snowflake_keypair_connection(
+        account="old-account", private_key_passphrase="stored-passphrase"
+    )
+    incoming = _snowflake_keypair_connection(
+        account="new-account",
+        private_key="new-private-key",
+        private_key_passphrase="",
+    )
+
+    updated = service._with_stored_secrets(
+        incoming,
+        stored,
+    )
+
+    assert updated["private_key"] == "new-private-key"
+
+
+def test_test_connection_requires_a_passphrase_for_an_encrypted_key() -> None:
+    stored = _snowflake_keypair_connection(
+        account="old-account", private_key_passphrase="stored-passphrase"
+    )
+    incoming = _snowflake_keypair_connection(
+        account="new-account",
+        private_key="-----BEGIN ENCRYPTED PRIVATE KEY-----\nnew-key\n",
+        private_key_passphrase="",
+    )
+
+    with pytest.raises(ValueError, match="private key passphrase is not reused"):
+        service._with_stored_secrets(
+            incoming,
+            stored,
+        )
+
+
+def test_test_connection_requires_a_kyuubi_password_for_uploaded_truststores() -> None:
+    stored = _kyuubi_connection()
+    incoming = {
+        **stored,
+        "host": "new-hive.example.com",
+        "truststore": "",
+        "truststore_file": "base64-keystore",
+        "truststore_password": "",
+    }
+
+    with pytest.raises(ValueError, match="truststore password is not reused"):
+        service._with_stored_secrets(
+            incoming,
+            stored,
+        )
 
 
 def test_update_connection_keeps_the_stored_secret_when_left_blank() -> None:
@@ -250,6 +615,66 @@ def test_update_connection_keeps_the_stored_truststore_password() -> None:
 
     updated = json.loads(insert_connection.call_args.kwargs["connection"])
     assert updated["truststore_password"] == "secret"
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {
+            "type": "postgres",
+            "host": "db.example.com",
+            "port": "5432",
+            "user": "analyst",
+            "password": "secret",
+            "database": "database",
+        },
+        {
+            "type": "mysql",
+            "host": "db.example.com",
+            "port": "3306",
+            "user": "analyst",
+            "password": "secret",
+            "database": "database",
+        },
+        {
+            "type": "oracle",
+            "host": "db.example.com",
+            "port": "1521",
+            "user": "HR",
+            "password": "secret",
+            "database": "database",
+        },
+    ],
+    ids=["postgres", "mysql", "oracle"],
+)
+def test_update_and_test_connection_both_require_password_on_host_change(
+    stored: dict[str, object],
+) -> None:
+    edited = {**stored, "host": "other.example.com", "password": ""}
+    with (
+        patch.object(service, "_stored_connection", return_value=stored),
+        patch.object(service, "insert_connection") as insert_connection,
+    ):
+        with pytest.raises(ValueError, match="password is not reused"):
+            service.test_connection(edited, replacing="database")
+        with pytest.raises(ValueError, match="password is not reused"):
+            service.update_connection(database_name="database", connection=edited)
+
+    insert_connection.assert_not_called()
+
+
+def test_update_sql_server_reports_missing_host_instead_of_endpoint_change() -> None:
+    stored = _mssql_connection()
+    incomplete = {key: value for key, value in stored.items() if key != "host"}
+    with (
+        patch.object(service, "_stored_connection", return_value=stored),
+        patch.object(service, "insert_connection") as insert_connection,
+        pytest.raises(ValueError, match=r"(?i)host") as exc_info,
+    ):
+        service.update_connection(database_name="main", connection=incomplete)
+
+    assert "cannot be changed" not in str(exc_info.value)
+    insert_connection.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1058,6 +1483,226 @@ def test_oracle_explicit_schema_with_single_schema_is_accepted(
             trigger_ingest.assert_called_once()
 
 
+@pytest.mark.parametrize("connection_type", ["mssql", "sqlserver"])
+@pytest.mark.parametrize("vault", [False, True], ids=["catalog", "vault"])
+def test_create_sql_server_rejects_an_existing_catalog_database(
+    connection_type: str, vault: bool
+) -> None:
+    """A leftover or upload-created catalog row must not be silently attached."""
+    with (
+        patch.object(service, "_database_already_connected", return_value=False),
+        patch.object(
+            service, "find_catalog_name_for_connection", return_value="shop"
+        ) as find_db,
+        patch.object(service, "is_vault_configured", return_value=vault),
+        patch.object(service, "write_secret") as write_secret,
+        patch.object(service, "insert_connection") as insert_connection,
+        patch.object(service, "_refresh_connection_caches") as refresh_caches,
+        patch.object(service, "trigger_ingest") as trigger_ingest,
+        pytest.raises(ValueError, match="catalog database named 'shop' already exists"),
+    ):
+        service.create_connection(
+            connection=_mssql_connection(type=connection_type, database="Shop")
+        )
+
+    find_db.assert_called_once_with("Shop")
+    write_secret.assert_not_called()
+    insert_connection.assert_not_called()
+    refresh_caches.assert_not_called()
+    trigger_ingest.assert_not_called()
+
+
+def test_create_sql_server_checks_catalog_database_after_acquiring_scope_lock() -> None:
+    existing: str | None = None
+
+    @contextmanager
+    def upload_creates_scope(database_name: str) -> Iterator[None]:
+        nonlocal existing
+        assert database_name == "Shop"
+        existing = "shop"
+        yield
+
+    with (
+        patch.object(service, "hold_scope", upload_creates_scope),
+        patch.object(service, "_database_already_connected", return_value=False),
+        patch.object(
+            service, "find_catalog_name_for_connection", side_effect=lambda _: existing
+        ),
+        patch.object(service, "write_secret") as write_secret,
+        patch.object(service, "insert_connection") as insert_connection,
+        patch.object(service, "trigger_ingest") as trigger_ingest,
+        pytest.raises(ValueError, match="catalog database named 'shop' already exists"),
+    ):
+        service.create_connection(connection=_mssql_connection(database="Shop"))
+
+    write_secret.assert_not_called()
+    insert_connection.assert_not_called()
+    trigger_ingest.assert_not_called()
+
+
+def test_create_sql_server_succeeds_when_catalog_database_is_absent() -> None:
+    connection = _mssql_connection(database="Shop")
+    with (
+        patch.object(service, "_database_already_connected", return_value=False),
+        patch.object(
+            service, "find_catalog_name_for_connection", return_value=None
+        ) as find_db,
+        patch.object(service, "is_vault_configured", return_value=False),
+        patch.object(service, "insert_connection") as insert_connection,
+        patch.object(service, "_refresh_connection_caches") as refresh_caches,
+        patch.object(service, "trigger_ingest") as trigger_ingest,
+    ):
+        service.create_connection(connection=connection)
+
+    find_db.assert_called_once_with("Shop")
+    insert_connection.assert_called_once()
+    refresh_caches.assert_called_once_with()
+    saved = json.loads(insert_connection.call_args.kwargs["connection"])
+    trigger_ingest.assert_called_once_with(
+        {"database": "Shop", "scope_version": saved["scope_version"]}
+    )
+
+
+def test_test_connection_rejects_new_sql_server_when_catalog_database_exists() -> None:
+    with (
+        patch.object(service, "_database_already_connected", return_value=False),
+        patch.object(
+            service, "find_catalog_name_for_connection", return_value="shop"
+        ) as find_db,
+        patch.object(service, "create_connector") as create_connector,
+        pytest.raises(ValueError, match="catalog database named 'shop' already exists"),
+    ):
+        service.test_connection(_mssql_connection(database="Shop"))
+
+    find_db.assert_called_once_with("Shop")
+    create_connector.assert_not_called()
+
+
+@pytest.mark.parametrize("vault", [False, True], ids=["catalog", "vault"])
+def test_create_connection_trims_database_and_type_consistently(vault: bool) -> None:
+    locked: list[str] = []
+
+    @contextmanager
+    def record_lock(database_name: str) -> Iterator[None]:
+        locked.append(database_name)
+        yield
+
+    with (
+        patch.object(service, "hold_scope", record_lock),
+        patch.object(service, "list_connections", return_value=[]),
+        patch.object(
+            service, "find_catalog_name_for_connection", return_value=None
+        ) as find_db,
+        patch.object(service, "is_vault_configured", return_value=vault),
+        patch.object(service, "write_secret") as write_secret,
+        patch.object(service, "insert_connection") as insert_connection,
+        patch.object(service, "_refresh_connection_caches"),
+        patch.object(service, "trigger_ingest") as trigger_ingest,
+    ):
+        created = service.create_connection(
+            connection=_mssql_connection(type=" mssql ", database=" Shop ")
+        )
+
+    assert locked == ["Shop"]
+    find_db.assert_called_once_with("Shop")
+    assert created["database"] == "Shop"
+    assert created["type"] == "mssql"
+    assert insert_connection.call_args.kwargs["database_name"] == "Shop"
+    if vault:
+        write_secret.assert_called_once()
+        secret_name, secret_payload = write_secret.call_args.args
+        assert secret_name == "Shop"
+        assert secret_payload["database"] == "Shop"
+        assert secret_payload["type"] == "mssql"
+    else:
+        saved = json.loads(insert_connection.call_args.kwargs["connection"])
+        assert saved["database"] == "Shop"
+        assert saved["type"] == "mssql"
+    ingested = trigger_ingest.call_args.args[0]
+    assert ingested == {
+        "database": "Shop",
+        "scope_version": created["scope_version"],
+    }
+    assert "password" not in ingested
+    assert "user" not in ingested
+
+
+@pytest.mark.parametrize("database", [None, "", "   "])
+def test_create_connection_rejects_missing_or_blank_database(
+    database: str | None,
+) -> None:
+    with (
+        patch.object(service, "insert_connection") as insert_connection,
+        pytest.raises(ValueError, match="Database name is required"),
+    ):
+        service.create_connection(connection=_mssql_connection(database=database))
+
+    insert_connection.assert_not_called()
+
+
+def test_create_sql_server_padded_database_rejects_existing_connection() -> None:
+    with (
+        patch.object(
+            service,
+            "list_connections",
+            return_value=[_mssql_connection(database="shop")],
+        ),
+        patch.object(service, "insert_connection") as insert_connection,
+        pytest.raises(ValueError, match="already exists"),
+    ):
+        service.create_connection(connection=_mssql_connection(database=" Shop "))
+
+    insert_connection.assert_not_called()
+
+
+@pytest.mark.parametrize("padded_type", [" mssql ", "\tsqlserver\n"])
+def test_sql_server_endpoint_guard_trims_stored_and_incoming_type(
+    padded_type: str,
+) -> None:
+    stored = _mssql_connection(type=padded_type)
+    edited = _mssql_connection(
+        type=padded_type, host="other.example.test", password="fresh-password"
+    )
+    with pytest.raises(ValueError, match="SQL Server connection's host or port"):
+        service._validate_sql_server_endpoint(edited, stored)
+
+    with pytest.raises(ValueError, match="SQL Server connection's host or port"):
+        service._validate_sql_server_endpoint({**edited, "type": "postgres"}, stored)
+
+    with (
+        patch.object(service, "_stored_connection", return_value=stored),
+        patch.object(service, "create_connector") as create_connector,
+        patch.object(service, "insert_connection") as insert_connection,
+    ):
+        with pytest.raises(ValueError, match="SQL Server connection's host or port"):
+            service.test_connection(edited, replacing="main")
+        with pytest.raises(ValueError, match="SQL Server connection's host or port"):
+            service.update_connection(database_name="main", connection=edited)
+
+    create_connector.assert_not_called()
+    insert_connection.assert_not_called()
+
+
+def test_admission_rejects_casefold_colliding_database_name() -> None:
+    """Names indistinguishable under casefold must not both be admitted."""
+    with (
+        patch.object(
+            service,
+            "list_connections",
+            return_value=[_mssql_connection(database="straße")],
+        ),
+        patch.object(service, "create_connector") as create_connector,
+        patch.object(service, "insert_connection") as insert_connection,
+    ):
+        with pytest.raises(ValueError, match="already exists"):
+            service.test_connection(_mssql_connection(database="STRASSE"))
+        with pytest.raises(ValueError, match="already exists"):
+            service.create_connection(connection=_mssql_connection(database="STRASSE"))
+
+    create_connector.assert_not_called()
+    insert_connection.assert_not_called()
+
+
 def _odbc_connection(**changes: object) -> dict[str, object]:
     return {
         "type": "odbc",
@@ -1166,3 +1811,160 @@ def test_an_odbc_edit_cannot_repeat_an_attribute() -> None:
     )
     with pytest.raises(ValueError, match="more than once"):
         _update_odbc(stored, incoming)
+
+
+@pytest.mark.parametrize("field,value", [("host", ""), ("port", "bad")])
+def test_invalid_stored_sql_server_endpoint_requires_recreation(
+    field: str, value: str
+) -> None:
+    with (
+        patch.object(
+            service,
+            "_stored_connection",
+            return_value=_mssql_connection(**{field: value}),
+        ),
+        patch.object(service, "create_connector") as connect,
+        pytest.raises(ValueError, match="saved SQL Server endpoint is invalid"),
+    ):
+        service.test_connection(_mssql_connection(password=""), replacing="main")
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("stored", "changes", "label"),
+    [
+        (
+            _snowflake_keypair_connection(),
+            {"account": "other", "private_key": ""},
+            "private key",
+        ),
+        (_fabric_connection(), {"host": "other", "password": ""}, "client secret"),
+        (
+            {"type": "bigquery", "credentials_json": "{}"},
+            {"auth_mode": "other", "credentials_json": ""},
+            "service account JSON",
+        ),
+    ],
+)
+def test_credential_error_names_the_missing_secret(
+    stored: dict[str, object], changes: dict[str, object], label: str
+) -> None:
+    with pytest.raises(ValueError, match=label):
+        service._with_stored_secrets({**stored, **changes}, stored)
+
+
+@pytest.mark.parametrize(
+    ("saved", "incoming"), [("strasse", "straße"), ("straße", "STRASSE")]
+)
+def test_sql_server_rejects_folded_catalog_only_names(
+    saved: str, incoming: str
+) -> None:
+    from auto_ontology.dal import connections, scope_lock
+
+    assert scope_lock._scope_key(saved) == scope_lock._scope_key(incoming)
+    with (
+        patch.object(connections, "store") as store,
+        patch.object(service, "_database_already_connected", return_value=False),
+        patch.object(service, "create_connector") as connect,
+        pytest.raises(ValueError, match="catalog database named"),
+    ):
+        store.return_value.query_read.return_value = [{"name": saved}]
+        service.test_connection(_mssql_connection(database=incoming))
+    connect.assert_not_called()
+
+
+def test_scope_version_is_server_managed_and_stripped_from_public_payload() -> None:
+    from auto_ontology.server.connections.router import _serialize_connection
+
+    stored_payloads: list[dict[str, object]] = []
+
+    def fake_insert(*, connection: str, database_name: str) -> dict[str, object]:
+        stored_payloads.append(json.loads(connection))
+        return {"name": database_name}
+
+    with (
+        patch.object(service, "_database_already_connected", return_value=False),
+        patch.object(service, "find_catalog_name_for_connection", return_value=None),
+        patch.object(service, "is_vault_configured", return_value=False),
+        patch.object(service, "insert_connection", side_effect=fake_insert),
+        patch.object(service, "_refresh_connection_caches"),
+        patch.object(service, "trigger_ingest"),
+    ):
+        created = service.create_connection(
+            connection=_mssql_connection(schemas=["hidden"], scope_version="forged")
+        )
+
+    assert created["scope_version"] != "forged"
+    assert isinstance(created["scope_version"], str) and created["scope_version"]
+    assert "scope_version" not in _serialize_connection(created)["connection"]
+
+    # Credential-only edit keeps the saved scope_version and allows blank password reuse.
+    with (
+        patch.object(service, "_stored_connection", return_value=dict(created)),
+        patch.object(service, "is_vault_configured", return_value=False),
+        patch.object(service, "insert_connection", side_effect=fake_insert),
+        patch.object(service, "_refresh_connection_caches"),
+        patch.object(service, "trigger_ingest") as trigger_ingest,
+    ):
+        rotated = service.update_connection(
+            database_name="main",
+            connection=_mssql_connection(password="new-secret", schemas=["hidden"]),
+        )
+    assert rotated["scope_version"] == created["scope_version"]
+    trigger_ingest.assert_not_called()
+
+    # Widening the schema allowlist stamps a new scope_version and triggers re-ingest.
+    with (
+        patch.object(service, "_stored_connection", return_value=dict(rotated)),
+        patch.object(service, "is_vault_configured", return_value=False),
+        patch.object(service, "insert_connection", side_effect=fake_insert),
+        patch.object(service, "_refresh_connection_caches"),
+        patch.object(service, "trigger_ingest") as trigger_ingest,
+    ):
+        widened = service.update_connection(
+            database_name="main",
+            connection=_mssql_connection(password="", schemas=[]),
+        )
+    assert widened["scope_version"] != rotated["scope_version"]
+    trigger_ingest.assert_called_once()
+
+    # Changing the SQL Server login (without changing filters) also stamps a
+    # new scope_version so the old login cannot erase the new login's catalog.
+    with (
+        patch.object(service, "_stored_connection", return_value=dict(widened)),
+        patch.object(service, "is_vault_configured", return_value=False),
+        patch.object(service, "insert_connection", side_effect=fake_insert),
+        patch.object(service, "_refresh_connection_caches"),
+        patch.object(service, "trigger_ingest") as trigger_ingest,
+    ):
+        reassigned = service.update_connection(
+            database_name="main",
+            connection=_mssql_connection(
+                user="other-reader", password="other-password", schemas=[]
+            ),
+        )
+    assert reassigned["scope_version"] != widened["scope_version"]
+    trigger_ingest.assert_not_called()
+
+
+def test_ingestion_proxy_trigger_ingest_never_sends_credentials() -> None:
+    from unittest.mock import MagicMock
+
+    from auto_ontology.server.ingestion import proxy
+
+    response = MagicMock()
+    with patch.object(proxy.httpx, "post", return_value=response) as post:
+        proxy.trigger_ingest(
+            _mssql_connection(
+                database="Shop",
+                user="sa_reader",
+                password="top-secret-password",
+                scope_version="rev-42",
+            )
+        )
+
+    post.assert_called_once()
+    sent = post.call_args.kwargs["json"]
+    assert sent == {"database": "Shop", "scope_version": "rev-42"}
+    assert "password" not in sent
+    assert "user" not in sent
