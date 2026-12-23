@@ -13,6 +13,10 @@ import pandas as pd
 import pytest
 import sqlglot
 
+from auto_ontology.catalog import sql_parse
+from auto_ontology.connectors.bigquery import BigQueryDatabase
+from auto_ontology.connectors.duckdb import DuckDBDatabase
+from auto_ontology.connectors.trino import TrinoDatabase
 from auto_ontology.server import sql_utils
 
 
@@ -55,6 +59,15 @@ def test_falls_back_when_there_are_no_connectors(mock_connectors: MagicMock) -> 
     assert sql_utils.get_dialects() == sql_utils._DEFAULT_DIALECTS
 
 
+def test_source_with_no_schema_ids_does_not_load_all_databases() -> None:
+    with (
+        patch.object(sql_utils, "fetch_schema_ids_for_database", return_value=[]),
+        patch.object(sql_utils, "get_schemas_by_ids") as load_schemas,
+    ):
+        assert sql_utils.get_schemas("east") == {}
+        load_schemas.assert_not_called()
+
+
 def test_sql_naming_no_catalog_table_asks_for_a_full_query() -> None:
     with patch.object(sql_utils, "parse_query_single", return_value=None):
         with pytest.raises(sql_utils.SqlParseError) as raised:
@@ -79,3 +92,276 @@ def test_sql_naming_a_column_its_table_lacks_is_rejected() -> None:
             sql_utils.validate_sql(sql, ["postgres"], schemas)
         valid = sql.replace("order_line__quantity", "quantity")
         assert sql_utils.validate_sql(valid, ["postgres"], schemas) is parsed
+
+
+def _sales_snapshot(*owners: str, schema: str = "sales", table: str = "orders") -> dict:
+    return _snapshot(*((owner, table) for owner in owners), schema=schema)
+
+
+def _snapshot(*tables: tuple[str, str], schema: str = "sales") -> dict:
+    from auto_ontology.retrieval.data_access import graph_schemas
+
+    rows = [
+        {
+            "database_name": owner,
+            "table_schema": schema,
+            "table_name": table,
+            "table_id": f"{owner}-{table}",
+            "column_name": "id",
+            "column_id": f"{owner}-{table}-id",
+            "data_type": "INT",
+        }
+        for owner, table in tables
+    ]
+    with patch.object(graph_schemas, "fetch_schemas_by_ids", return_value=rows):
+        return graph_schemas.get_schemas_by_ids()
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM west.sales.orders",
+        "SELECT a.id FROM sales.orders a JOIN west.sales.orders b ON a.id = b.id",
+        "WITH orders AS (SELECT id FROM west.sales.orders) SELECT id FROM orders",
+        "SELECT a.id FROM east.sales.orders a JOIN east.sales.missing b ON a.id = b.id",
+    ],
+)
+def test_validation_rejects_unverified_catalog_tables(sql: str) -> None:
+    connector = TrinoDatabase("trino://analyst@localhost:8080/east")
+    with patch.object(sql_parse, "get_connectors", return_value=[connector]):
+        with pytest.raises(sql_utils.SqlParseError, match="west|missing"):
+            sql_utils.validate_sql(sql, ["trino"], _sales_snapshot("east"))
+
+
+@pytest.mark.parametrize(
+    ("schema", "table"),
+    [("sales.audit", "orders"), ("retail", "audit.orders")],
+)
+def test_dotted_identifiers_cannot_redirect_catalog_bindings(
+    schema: str, table: str
+) -> None:
+    connector = TrinoDatabase("trino://analyst@localhost:8080/east")
+    schemas = _sales_snapshot("east", schema=schema, table=table) | _sales_snapshot(
+        "west"
+    )
+    # A second, known source would otherwise mask an unresolved table.
+    sql = f'SELECT a.id FROM east."{schema}"."{table}" a JOIN sales.orders b ON a.id = b.id'
+    with patch.object(sql_parse, "get_connectors", return_value=[connector]):
+        with pytest.raises(sql_utils.SqlParseError, match="east"):
+            sql_utils.validate_sql(sql, ["trino"], schemas)
+
+
+def test_review_binds_a_table_sharing_a_cte_name_only_in_its_own_catalog() -> None:
+    from auto_ontology.dal import sql_attribute_baselines as baselines
+
+    connector = TrinoDatabase("trino://analyst@localhost:8080/east")
+    sql = "WITH orders AS (SELECT id FROM west.sales.orders) SELECT id FROM orders"
+    with (
+        patch.object(sql_parse, "get_connectors", return_value=[connector]),
+        patch.object(baselines, "get_schemas", return_value=_sales_snapshot("east")),
+        patch.object(baselines, "review_sources", return_value=[("east", "trino")]),
+    ):
+        with pytest.raises(sql_utils.SqlParseError, match="west"):
+            baselines.validate_for_review("attr", sql)
+        _, query = baselines.validate_for_review("attr", sql.replace("west", "EAST"))
+        assert query.get_tables_ids() == ["east-orders"]
+        assert query.get_column_ids() == ["east-orders-id"]
+
+
+def test_explicit_catalog_needs_one_verifiable_source() -> None:
+    sql = "SELECT id FROM east.sales.orders"
+    with patch.object(sql_parse, "get_connectors", return_value=[]):
+        with pytest.raises(sql_utils.SqlParseError, match="east"):
+            sql_utils.validate_sql(sql, ["trino"], _sales_snapshot("east"))
+        query = sql_utils.validate_sql(
+            "SELECT id FROM sales.orders", ["trino"], _sales_snapshot("east")
+        )
+        assert query.get_column_ids() == ["east-orders-id"]
+    connector = TrinoDatabase("trino://analyst@localhost:8080/east")
+    with patch.object(sql_parse, "get_connectors", return_value=[connector]):
+        with pytest.raises(sql_utils.SqlParseError, match="east"):
+            sql_utils.validate_sql(sql, ["trino"], _sales_snapshot("east", "west"))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_shared_schema_resolves_the_owner_of_each_table(reverse: bool) -> None:
+    tables = [("east", "orders"), ("west", "returns")]
+    schemas = _snapshot(*(tables[::-1] if reverse else tables))
+    connectors = [
+        TrinoDatabase(f"trino://analyst@localhost:8080/{owner}") for owner, _ in tables
+    ]
+    with patch.object(sql_parse, "get_connectors", return_value=connectors):
+        for owner, table in tables:
+            sql = f"SELECT id FROM {owner}.sales.{table}"
+            query = sql_utils.validate_sql(sql, ["trino"], schemas)
+            assert query.get_tables_ids() == [f"{owner}-{table}"]
+            assert query.get_column_ids() == [f"{owner}-{table}-id"]
+        with pytest.raises(sql_utils.SqlParseError, match="west"):
+            sql_utils.validate_sql(
+                "SELECT id FROM west.sales.orders", ["trino"], schemas
+            )
+
+
+def test_schema_qualified_table_uses_its_owners_dialect() -> None:
+    connectors = [_connector("west", "snowflake"), _connector("east", "postgres")]
+    with patch.object(sql_parse, "get_connectors", return_value=connectors):
+        query = sql_utils.validate_sql(
+            "SELECT id FROM sales.orders",
+            ["snowflake", "postgres"],
+            _sales_snapshot("east"),
+        )
+        assert query.get_column_ids() == ["east-orders-id"]
+
+
+def test_duckdb_accepts_only_the_connected_database() -> None:
+    with (
+        DuckDBDatabase(":memory:", read_only=False) as connector,
+        patch.object(sql_parse, "get_connectors", return_value=[connector]),
+    ):
+        connector.execute("CREATE TABLE orders AS SELECT 7 AS id")
+        schemas = _sales_snapshot(connector.database_name, schema="main")
+        sql = "SELECT id FROM memory.main.orders"
+        assert connector.execute(sql)["id"].tolist() == [7]
+        query = sql_utils.validate_sql(sql, ["duckdb"], schemas)
+        assert query.get_tables_ids() == ["memory-orders"]
+        assert query.get_column_ids() == ["memory-orders-id"]
+        with pytest.raises(sql_utils.SqlParseError, match="other"):
+            sql_utils.validate_sql(sql.replace("memory", "other"), ["duckdb"], schemas)
+
+
+@pytest.mark.parametrize("catalog", ["east", "west"])
+def test_history_only_records_cte_sources_in_the_selected_catalog(catalog: str) -> None:
+    connector = TrinoDatabase("trino://analyst@localhost:8080/east")
+    sql = (
+        f"WITH orders AS (SELECT id FROM {catalog}.sales.orders) SELECT id FROM orders"
+    )
+    rows = pd.DataFrame([{"query_text": sql, "end_time": pd.Timestamp("2025-01-01")}])
+    schemas = _sales_snapshot("east")
+    # Freshly ingested tables get their owner from the schema's database node.
+    schemas["sales"].tables_df.drop(columns="database_name", inplace=True)
+    parsed = {}
+    with (
+        patch.object(sql_parse, "get_connectors", return_value=[connector]),
+        patch.object(sql_parse, "get_sql_by_full_query", return_value=None) as lookup,
+    ):
+        failed = sql_parse.parse_queries_df(
+            ["trino"], parsed, rows, schemas, pd.DataFrame()
+        )
+    if catalog == "west":
+        lookup.assert_not_called()
+        assert [row["query_text"] for row in failed] == [sql]
+        assert not parsed
+    else:
+        assert not failed
+        (query,) = parsed.values()
+        assert query.get_tables_ids() == ["east-orders"]
+        assert query.get_column_ids() == ["east-orders-id"]
+
+
+def test_export_omits_columns_from_a_foreign_catalog_in_a_cte() -> None:
+    from auto_ontology.dal.model_interchange import _column_ids_from_sql
+
+    connector = TrinoDatabase("trino://analyst@localhost:8080/east")
+    schemas = _sales_snapshot("east")
+    sql = "WITH orders AS (SELECT id FROM east.sales.orders) SELECT id FROM orders"
+    with patch.object(sql_parse, "get_connectors", return_value=[connector]):
+        assert _column_ids_from_sql(sql, ["trino"], schemas) == ["east-orders-id"]
+        assert (
+            _column_ids_from_sql(sql.replace("east", "west"), ["trino"], schemas) == []
+        )
+
+
+@pytest.mark.parametrize(
+    "source", ['"Orders"', 'sales."Orders"', 'east.sales."Orders"']
+)
+def test_case_colliding_tables_do_not_bind_the_first_match(source: str) -> None:
+    connector = _connector("east", "postgres")
+    connector.qualify.return_value = "sales._"
+    sql = f"SELECT id FROM {source}"
+    if "." in source:
+        sql = f"WITH orders AS ({sql}) SELECT id FROM orders"
+    with patch.object(sql_parse, "get_connectors", return_value=[connector]):
+        query = sql_utils.validate_sql(sql, ["postgres"], _snapshot(("east", "Orders")))
+        assert query.get_tables_ids() == ["east-Orders"]
+        assert query.get_column_ids() == ["east-Orders-id"]
+        with pytest.raises(sql_utils.SqlParseError, match="Cannot verify"):
+            sql_utils.validate_sql(sql, ["postgres"], _sales_snapshot("east"))
+        ambiguous = _snapshot(("east", "orders"), ("east", "Orders"))
+        with pytest.raises(sql_utils.SqlParseError, match="Ambiguous table name"):
+            sql_utils.validate_sql(sql, ["postgres"], ambiguous)
+
+
+@pytest.mark.parametrize("schema,table", [("Sales", "orders"), ("sales", "Orders")])
+def test_postgres_folds_unquoted_names_before_binding(schema: str, table: str) -> None:
+    sql = f"SELECT id FROM {schema}.{table}"
+    with pytest.raises(sql_utils.SqlParseError, match="Cannot verify"):
+        sql_utils.validate_sql(
+            sql, ["postgres"], _sales_snapshot("east", schema=schema, table=table)
+        )
+    query = sql_utils.validate_sql(sql, ["postgres"], _sales_snapshot("east"))
+    assert query.get_column_ids() == ["east-orders-id"]
+
+
+def test_tsql_does_not_bind_a_linked_server_as_the_local_database() -> None:
+    connector = _connector("east", "tsql")
+    connector.qualify.return_value = "[sales].[_]"
+    schemas = _sales_snapshot("east")
+    with patch.object(sql_parse, "get_connectors", return_value=[connector]):
+        query = sql_utils.validate_sql(
+            "SELECT id FROM east.sales.orders", ["tsql"], schemas
+        )
+        assert query.get_tables_ids() == ["east-orders"]
+        with pytest.raises(sql_utils.SqlParseError, match="east"):
+            sql_utils.validate_sql(
+                "SELECT id FROM east.sales.wrong.orders", ["tsql"], schemas
+            )
+
+
+def test_bigquery_uses_the_dataset_owner_instead_of_the_connection_name() -> None:
+    connector = BigQueryDatabase(
+        "bigquery://billing/reporting?dataset=owner.sales&dataset=other.Sales"
+    )
+    schemas = _sales_snapshot("reporting")
+    with patch.object(sql_parse, "get_connectors", return_value=[connector]):
+        query = sql_utils.validate_sql(
+            "SELECT id FROM `owner.sales.orders`", ["bigquery"], schemas
+        )
+        assert query.get_tables_ids() == ["reporting-orders"]
+        with pytest.raises(sql_utils.SqlParseError, match="other"):
+            sql_utils.validate_sql(
+                "SELECT id FROM `other.Sales.orders`", ["bigquery"], schemas
+            )
+        for project in ("billing", "reporting", "other"):
+            with pytest.raises(sql_utils.SqlParseError, match=project):
+                sql_utils.validate_sql(
+                    f"SELECT id FROM `{project}.sales.orders`", ["bigquery"], schemas
+                )
+
+
+def test_snowflake_folds_only_unquoted_catalog_names() -> None:
+    connector = _connector("EAST", "snowflake")
+    connector.qualify.return_value = '"SALES"."_"'
+    schemas = _sales_snapshot("EAST", schema="SALES", table="ORDERS")
+    with patch.object(sql_parse, "get_connectors", return_value=[connector]):
+        query = sql_utils.validate_sql(
+            "SELECT id FROM east.sales.orders", ["snowflake"], schemas
+        )
+        assert query.get_tables_ids() == ["EAST-ORDERS"]
+        with pytest.raises(sql_utils.SqlParseError, match="east"):
+            sql_utils.validate_sql(
+                'SELECT id FROM "east".sales.orders', ["snowflake"], schemas
+            )
+
+
+def test_bigquery_wildcard_checks_the_catalog_without_loading_shards() -> None:
+    connector = BigQueryDatabase("bigquery://billing/reporting?dataset=owner.Sales")
+    schemas = _sales_snapshot("reporting", schema="Sales", table="events_*")
+    with (
+        patch.object(sql_parse, "get_connectors", return_value=[connector]),
+        patch.object(connector, "_shard_families", return_value={}) as load_shards,
+    ):
+        query = sql_utils.validate_sql(
+            "SELECT id FROM `owner.Sales.events_*`", ["bigquery"], schemas
+        )
+        load_shards.assert_not_called()
+        assert query.get_tables_ids() == ["reporting-events_*"]
